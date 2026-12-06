@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""v2rayA tray indicator for KDE Plasma (StatusNotifierItem + DBusMenu).
+
+Shows a colored tray icon reflecting whether the v2rayA core is running:
+  green  - service active and core running
+  yellow - service active, but core is not running / API problem
+  grey   - service stopped
+Left click opens the v2rayA web panel.
+
+Dependencies: python3-dbus, python3-gi (both present on KDE systems).
+"""
+
+import json
+import math
+import os
+import socket
+import struct
+import subprocess
+import sys
+import urllib.request
+import zlib
+
+import dbus
+import dbus.service
+import dbus.mainloop.glib
+from gi.repository import GLib
+
+APP_TITLE = "v2rayA"
+BUS_NAME = "org.kde.StatusNotifierItem.v2raya"
+SNI_PATH = "/StatusNotifierItem"
+MENU_PATH = "/MenuBar"
+
+IFACE_SNI = "org.kde.StatusNotifierItem"
+IFACE_MENU = "com.canonical.dbusmenu"
+IFACE_PROPS = "org.freedesktop.DBus.Properties"
+
+PANEL_URL = "http://127.0.0.1:2017"
+SERVICE = "v2raya"
+POLL_SECONDS = 5
+
+COLORS = {
+    "on": (34, 197, 94),      # green
+    "warn": (245, 158, 11),   # amber
+    "off": (107, 114, 128),   # grey
+}
+
+
+# --------------------------------------------------------------------------
+# Icon generation (no external deps)
+# --------------------------------------------------------------------------
+
+def _blend(px, size, x, y, r, g, b, a):
+    if not (0 <= x < size and 0 <= y < size) or a <= 0:
+        return
+    i = (y * size + x) * 4
+    sa = a / 255.0
+    da = px[i + 3] / 255.0
+    outa = sa + da * (1 - sa)
+    if outa <= 0:
+        return
+    for k, sc in enumerate((r, g, b)):
+        px[i + k] = int((sc * sa + px[i + k] * da * (1 - sa)) / outa)
+    px[i + 3] = int(outa * 255)
+
+
+def _seg_dist(x, y, x1, y1, x2, y2):
+    dx, dy = x2 - x1, y2 - y1
+    if dx == 0 and dy == 0:
+        return math.hypot(x - x1, y - y1)
+    t = ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)
+    t = max(0.0, min(1.0, t))
+    return math.hypot(x - (x1 + t * dx), y - (y1 + t * dy))
+
+
+def make_rgba(state, size):
+    px = bytearray(size * size * 4)
+    f = size / 32.0
+    cx = cy = (size - 1) / 2.0
+    r = size * 0.46
+    cr, cg, cb = COLORS[state]
+
+    # colored circle with a soft edge
+    for y in range(size):
+        for x in range(size):
+            d = math.hypot(x - cx, y - cy)
+            cov = max(0.0, min(1.0, r + 0.8 - d))
+            if cov > 0:
+                _blend(px, size, x, y, cr, cg, cb, int(255 * cov))
+
+    def line(x1, y1, x2, y2, width):
+        w = (width * f) / 2.0
+        for y in range(size):
+            for x in range(size):
+                d = _seg_dist(x + 0.5, y + 0.5, x1 * f, y1 * f, x2 * f, y2 * f)
+                cov = max(0.0, min(1.0, w + 0.7 - d))
+                if cov > 0:
+                    _blend(px, size, x, y, 255, 255, 255, int(255 * cov))
+
+    def dot(x0, y0, rad):
+        rr = rad * f
+        for y in range(size):
+            for x in range(size):
+                d = math.hypot(x + 0.5 - x0 * f, y + 0.5 - y0 * f)
+                cov = max(0.0, min(1.0, rr + 0.7 - d))
+                if cov > 0:
+                    _blend(px, size, x, y, 255, 255, 255, int(255 * cov))
+
+    if state == "on":
+        line(9.5, 16.0, 14.0, 20.5, 3.4)
+        line(14.0, 20.5, 23.0, 10.0, 3.4)
+    elif state == "off":
+        line(10.5, 10.5, 21.5, 21.5, 3.2)
+        line(21.5, 10.5, 10.5, 21.5, 3.2)
+    else:  # warn
+        line(16.0, 8.5, 16.0, 19.0, 3.6)
+        dot(16.0, 23.5, 1.9)
+
+    return px
+
+
+def to_argb(rgba):
+    out = bytearray(len(rgba))
+    for i in range(0, len(rgba), 4):
+        out[i] = rgba[i + 3]
+        out[i + 1] = rgba[i]
+        out[i + 2] = rgba[i + 1]
+        out[i + 3] = rgba[i + 2]
+    return bytes(out)
+
+
+_icon_cache = {}
+
+
+def icon_pixmaps(state):
+    if state not in _icon_cache:
+        items = []
+        for size in (32, 64):
+            data = to_argb(make_rgba(state, size))
+            items.append((size, size, dbus.ByteArray(data)))
+        _icon_cache[state] = dbus.Array(items, signature="(iiay)")
+    return _icon_cache[state]
+
+
+def write_png(path, state, size):
+    rgba = make_rgba(state, size)
+    raw = b"".join(
+        b"\x00" + bytes(rgba[y * size * 4:(y + 1) * size * 4])
+        for y in range(size)
+    )
+
+    def chunk(tag, data):
+        return (
+            struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+    with open(path, "wb") as fh:
+        fh.write(png)
+
+
+# --------------------------------------------------------------------------
+# Status detection
+# --------------------------------------------------------------------------
+
+def _port_open(port):
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.25)
+            return s.connect_ex(("127.0.0.1", port)) == 0
+    except OSError:
+        return False
+
+
+def _core_ports_open():
+    return any(_port_open(p) for p in (20170, 20171, 20172))
+
+
+def detect_state():
+    """Return (state, tooltip_text)."""
+    active = None
+    try:
+        out = subprocess.run(
+            ["systemctl", "show", SERVICE, "-p", "ActiveState", "-p", "SubState"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+        props = dict(
+            line.split("=", 1) for line in out.splitlines() if "=" in line
+        )
+        active = props.get("ActiveState")
+    except Exception:
+        active = None
+
+    if active != "active":
+        return "off", "Служба v2rayA остановлена"
+
+    api = None
+    try:
+        with urllib.request.urlopen(PANEL_URL + "/api/version", timeout=1.5) as resp:
+            api = json.load(resp).get("data") or {}
+    except Exception:
+        api = None
+
+    if api is None:
+        if _core_ports_open():
+            return "on", "Ядро работает (API не отвечает)"
+        return "warn", "Служба работает, API не отвечает"
+
+    lke = api.get("lastKernelExit")
+    version = api.get("coreVersion") or ""
+    err = api.get("coreVersionErr") or ""
+
+    if lke == "running" or _core_ports_open():
+        text = "Подключено"
+        if version:
+            text += " · ядро " + version
+        return "on", text
+    if err:
+        return "warn", "Ошибка ядра: " + err[:80]
+    return "warn", "Служба работает, ядро не запущено"
+
+
+# --------------------------------------------------------------------------
+# DBus objects
+# --------------------------------------------------------------------------
+
+def _v(value):
+    return value
+
+
+class SniItem(dbus.service.Object):
+    def __init__(self, bus, menu):
+        super().__init__(bus, SNI_PATH)
+        self.menu = menu
+        self.state = None
+        self.tooltip = "Проверка состояния…"
+
+    # ----- properties -----
+    def _props(self):
+        state = self.state or "warn"
+        pixmaps = icon_pixmaps(state)
+        icon_names = {
+            "on": "network-vpn",
+            "warn": "dialog-warning",
+            "off": "network-offline",
+        }
+        tooltip = dbus.Struct(
+            (
+                dbus.String(""),
+                pixmaps,
+                dbus.String(APP_TITLE),
+                dbus.String(self.tooltip),
+            ),
+            signature="(sa(iiay)ss)",
+            variant_level=1,
+        )
+        return dbus.Dictionary(
+            {
+                "Category": dbus.String("ApplicationStatus", variant_level=1),
+                "Id": dbus.String("v2raya-tray", variant_level=1),
+                "Title": dbus.String(APP_TITLE, variant_level=1),
+                "Status": dbus.String("Active", variant_level=1),
+                "IconName": dbus.String(icon_names.get(state, "network-vpn"), variant_level=1),
+                "IconPixmap": pixmaps,
+                "OverlayIconName": dbus.String("", variant_level=1),
+                "OverlayIconPixmap": dbus.Array([], signature="(iiay)", variant_level=1),
+                "AttentionIconName": dbus.String("", variant_level=1),
+                "AttentionIconPixmap": dbus.Array([], signature="(iiay)", variant_level=1),
+                "AttentionMovieName": dbus.String("", variant_level=1),
+                "ToolTip": tooltip,
+                "ItemIsMenu": dbus.Boolean(False, variant_level=1),
+                "Menu": dbus.ObjectPath(MENU_PATH, variant_level=1),
+                "WindowId": dbus.UInt32(0, variant_level=1),
+                "IconThemePath": dbus.String("", variant_level=1),
+            },
+            signature="sv",
+        )
+
+    @dbus.service.method(IFACE_PROPS, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        return self._props().get(prop, dbus.String("", variant_level=1))
+
+    @dbus.service.method(IFACE_PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        return self._props()
+
+    # ----- SNI actions -----
+    @dbus.service.method(IFACE_SNI, in_signature="ii", out_signature="")
+    def Activate(self, x, y):
+        open_panel()
+
+    @dbus.service.method(IFACE_SNI, in_signature="ii", out_signature="")
+    def SecondaryActivate(self, x, y):
+        open_panel()
+
+    @dbus.service.method(IFACE_SNI, in_signature="ii", out_signature="")
+    def ContextMenu(self, x, y):
+        pass
+
+    @dbus.service.method(IFACE_SNI, in_signature="is", out_signature="")
+    def Scroll(self, delta, orientation):
+        pass
+
+    # ----- signals -----
+    @dbus.service.signal(IFACE_SNI, signature="s")
+    def NewStatus(self, status):
+        pass
+
+    @dbus.service.signal(IFACE_SNI, signature="")
+    def NewIcon(self):
+        pass
+
+    @dbus.service.signal(IFACE_SNI, signature="")
+    def NewToolTip(self):
+        pass
+
+    @dbus.service.signal(IFACE_SNI, signature="")
+    def NewTitle(self):
+        pass
+
+    # ----- state -----
+    def set_state(self, state, tooltip):
+        changed = state != self.state
+        self.state = state
+        self.tooltip = tooltip
+        if changed:
+            self.NewIcon()
+            self.NewToolTip()
+            self.NewStatus("Active")
+        self.menu.set_status_text(tooltip)
+
+
+class TrayMenu(dbus.service.Object):
+    def __init__(self, bus, on_open, on_refresh, on_quit):
+        super().__init__(bus, MENU_PATH)
+        self.on_open = on_open
+        self.on_refresh = on_refresh
+        self.on_quit = on_quit
+        self.revision = 1
+        self.status_text = "Проверка состояния…"
+
+    # ----- helpers -----
+    def _props_for(self, iid):
+        if iid == 0:
+            return dbus.Dictionary({}, signature="sv")
+        if iid == 1:
+            return dbus.Dictionary(
+                {
+                    "label": dbus.String("Открыть панель v2rayA"),
+                    "enabled": dbus.Boolean(True),
+                    "visible": dbus.Boolean(True),
+                },
+                signature="sv",
+            )
+        if iid == 2:
+            return dbus.Dictionary(
+                {"type": dbus.String("separator"), "visible": dbus.Boolean(True)},
+                signature="sv",
+            )
+        if iid == 3:
+            return dbus.Dictionary(
+                {
+                    "label": dbus.String("Обновить статус"),
+                    "enabled": dbus.Boolean(True),
+                    "visible": dbus.Boolean(True),
+                },
+                signature="sv",
+            )
+        if iid == 4:
+            return dbus.Dictionary(
+                {
+                    "label": dbus.String("Выход"),
+                    "enabled": dbus.Boolean(True),
+                    "visible": dbus.Boolean(True),
+                },
+                signature="sv",
+            )
+        if iid == 10:
+            return dbus.Dictionary(
+                {
+                    "label": dbus.String("Статус: " + self.status_text),
+                    "enabled": dbus.Boolean(False),
+                    "visible": dbus.Boolean(True),
+                },
+                signature="sv",
+            )
+        return dbus.Dictionary({}, signature="sv")
+
+    def _children_ids(self):
+        return [10, 2, 1, 3, 2, 4]
+
+    def _layout_item(self, iid, depth):
+        children = []
+        if iid == 0 and depth != 0:
+            for child in self._children_ids():
+                children.append(self._layout_item(child, -1 if depth < 0 else depth - 1))
+        return dbus.Struct(
+            (
+                dbus.Int32(iid),
+                self._props_for(iid),
+                dbus.Array(
+                    [dbus.Struct(c, signature="(ia{sv}av)") for c in children],
+                    signature="v",
+                ),
+            ),
+            signature="(ia{sv}av)",
+        )
+
+    # ----- DBusMenu methods -----
+    @dbus.service.method(IFACE_MENU, in_signature="iias", out_signature="u(ia{sv}av)")
+    def GetLayout(self, parent_id, recursion_depth, property_names):
+        return (dbus.UInt32(self.revision), self._layout_item(parent_id, recursion_depth))
+
+    @dbus.service.method(IFACE_MENU, in_signature="aias", out_signature="a(ia{sv})")
+    def GetGroupProperties(self, ids, property_names):
+        ids = [int(i) for i in ids] or [0] + self._children_ids()
+        return dbus.Array(
+            [
+                dbus.Struct(
+                    (dbus.Int32(i), self._props_for(i)), signature="ia{sv}"
+                )
+                for i in ids
+            ],
+            signature="(ia{sv})",
+        )
+
+    @dbus.service.method(IFACE_MENU, in_signature="is", out_signature="v")
+    def GetProperty(self, iid, name):
+        return self._props_for(int(iid)).get(name, dbus.String("", variant_level=1))
+
+    @dbus.service.method(IFACE_MENU, in_signature="isvu", out_signature="")
+    def Event(self, iid, event_id, data, timestamp):
+        iid = int(iid)
+        if str(event_id) != "clicked":
+            return
+        if iid == 1:
+            self.on_open()
+        elif iid == 3:
+            self.on_refresh()
+        elif iid == 4:
+            self.on_quit()
+
+    @dbus.service.method(IFACE_MENU, in_signature="a(isvu)", out_signature="ai")
+    def EventGroup(self, events):
+        for iid, event_id, _data, _ts in events:
+            self.Event(int(iid), str(event_id), None, 0)
+        return dbus.Array([], signature="i")
+
+    @dbus.service.method(IFACE_MENU, in_signature="i", out_signature="b")
+    def AboutToShow(self, iid):
+        self._touch()
+        return False
+
+    @dbus.service.method(IFACE_MENU, in_signature="ai", out_signature="aiai")
+    def AboutToShowGroup(self, ids):
+        self._touch()
+        return (dbus.Array([], signature="i"), dbus.Array([], signature="i"))
+
+    @dbus.service.signal(IFACE_MENU, signature="uu")
+    def LayoutUpdated(self, parent_id, revision):
+        pass
+
+    # ----- properties -----
+    @dbus.service.method(IFACE_PROPS, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        return self._menu_props().get(prop, dbus.String("", variant_level=1))
+
+    @dbus.service.method(IFACE_PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        return self._menu_props()
+
+    def _menu_props(self):
+        return dbus.Dictionary(
+            {
+                "Version": dbus.UInt32(3, variant_level=1),
+                "TextDirection": dbus.String("ltr", variant_level=1),
+                "Status": dbus.String("normal", variant_level=1),
+                "IconThemePath": dbus.Array([], signature="s", variant_level=1),
+            },
+            signature="sv",
+        )
+
+    # ----- update -----
+    def set_status_text(self, text):
+        if text != self.status_text:
+            self.status_text = text
+            self._touch()
+
+    def _touch(self):
+        self.revision += 1
+        self.LayoutUpdated(0, self.revision)
+
+
+# --------------------------------------------------------------------------
+# Actions / main loop
+# --------------------------------------------------------------------------
+
+def open_panel():
+    try:
+        subprocess.Popen(
+            ["xdg-open", PANEL_URL],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+
+    try:
+        busname = dbus.service.BusName(BUS_NAME, bus, do_not_queue=True)
+    except dbus.exceptions.NameExistsException:
+        print("v2raya-tray is already running", file=sys.stderr)
+        return 0
+
+    loop = GLib.MainLoop()
+    # keep references alive for the whole lifetime of the process
+    state = {"sni": None, "busname": busname}
+
+    def on_open():
+        open_panel()
+
+    def on_refresh():
+        poll()
+
+    def on_quit():
+        loop.quit()
+
+    menu = TrayMenu(bus, on_open, on_refresh, on_quit)
+    sni = SniItem(bus, menu)
+    state["sni"] = sni
+
+    def poll():
+        try:
+            st, text = detect_state()
+        except Exception as e:
+            st, text = "warn", "Ошибка проверки: " + str(e)[:60]
+        sni.set_state(st, text)
+        return True
+
+    def ensure_registered():
+        """Re-register after plasmashell restarts; no-op while all is fine."""
+        try:
+            obj = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
+            props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
+            items = [str(x) for x in props.Get(
+                "org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems"
+            )]
+            target = str(bus.get_unique_name()) + SNI_PATH
+            if target not in items:
+                dbus.Interface(obj, "org.kde.StatusNotifierWatcher").RegisterStatusNotifierItem(
+                    SNI_PATH
+                )
+        except Exception:
+            pass
+        return True
+
+    poll()
+    GLib.timeout_add_seconds(POLL_SECONDS, poll)
+    GLib.timeout_add_seconds(2, ensure_registered)
+
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--dump-icons":
+        out = sys.argv[2] if len(sys.argv) > 2 else "/tmp"
+        os.makedirs(out, exist_ok=True)
+        for st in ("on", "warn", "off"):
+            for size in (32, 64):
+                path = os.path.join(out, f"v2raya-{st}-{size}.png")
+                write_png(path, st, size)
+                print(path)
+        sys.exit(0)
+    sys.exit(main())
