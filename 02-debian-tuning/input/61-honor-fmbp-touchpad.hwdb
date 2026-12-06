@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# HONOR MagicBook Pro 14 (FMB-P): the Goodix touchpad (GXT7863, 27C6:01E0)
+# exposes vendor HID collections that Linux turns into the third input device
+# "GXT7863:00 27C6:01E0 UNKNOWN". That device emits KEY_BRIGHTNESSUP/DOWN
+# without a release, so the kernel autorepeats it and the screen jumps to full
+# brightness. It also has a stuck KEY_MICMUTE usage; the real Fn+F7 arrives via
+# huawei-wmi. Mapping the vendor usages to "reserved" stops the ghost keys
+# inside the kernel, for every desktop environment.
+#
+# Source: https://github.com/colorcube/Linux-on-Honor-Magicbook-14-Pro/issues/3
+#         fixes/udev/61-honor-fmbp-touchpad.hwdb
+evdev:input:b0018v27C6p01E0*
+ KEYBOARD_KEY_ff010003=reserved
+ KEYBOARD_KEY_ff010004=reserved
+ KEYBOARD_KEY_ff010001=reserved

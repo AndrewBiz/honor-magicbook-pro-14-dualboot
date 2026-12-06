@@ -1,10 +1,11 @@
-# Клавиши: фантомный mute микрофона
+# Клавиши, тачскрин и тачпад: фантомные события
 
-**Статус: применено на этой машине 2026-11-18.** Мигание значка микрофона ушло.
-Отдельный симптом — двойное переключение по `Fn+F7` — разобран ниже, решение по нему
-**не принято** (2026-11-19).
+**Статус: применено на этой машине.** Фантомный mute микрофона (FTSC1000) отключён
+2026-11-18; фантомная яркость от тачпада (Goodix GXT7863) исправлена 2026-12-06 через
+hwdb. `Fn+F2` и `Fn+F3` после этого работают. Отдельный симптом — двойное переключение
+по `Fn+F7` — разобран ниже, решение по нему **не принято** (2026-11-19).
 
-## Симптом
+## Первый симптом: фантомный mute микрофона
 
 После перезагрузки или посреди работы в центре экрана появляется значок микрофона и
 быстро мигает, будто кто-то непрерывно включает-выключает mute. Ощущение «дребезга
@@ -61,9 +62,12 @@ echo 1 | sudo tee /sys/class/input/input16/inhibited
    `atkbd serio0: Unknown key released ... code 0xf8`: EC шлёт лишний scancode `f8`
    вместе с Fn-клавишами, `atkbd` его всё равно отбрасывает (`EV_KEY` не появляется),
    так что запись косметическая.
-3. Перезагружает правила и hwdb (`systemd-hwdb update`, `udevadm control --reload`,
-   `udevadm trigger`), затем выставляет `inhibited=1` вручную — чтобы фикс начал работать
-   без перезагрузки.
+3. Копирует `61-honor-fmbp-touchpad.hwdb` в `/etc/udev/hwdb.d/` — переводит vendor-usages
+   Goodix-тачпада в `reserved`, чтобы фантом `GXT7863 ... UNKNOWN` не слал
+   `KEY_BRIGHTNESSUP`/`DOWN` и не крутил яркость до 100%.
+4. Перезагружает правила и hwdb (`systemd-hwdb update`, `udevadm control --reload`,
+   `udevadm trigger`), затем выставляет `inhibited=1` обеим фантомным коллекциям — чтобы
+   фикс начал работать без перезагрузки.
 
 ## Проверка
 
@@ -74,7 +78,9 @@ for d in /sys/class/input/input*; do
 done
 ```
 
-Ожидается `FTSC1000:00 2808:5662 UNKNOWN inhibited=1`, у остальных устройств — `0`.
+Ожидается `FTSC1000:00 2808:5662 UNKNOWN inhibited=1` и (с 2026-12-06)
+`GXT7863:00 27C6:01E0 UNKNOWN inhibited=1`; у остальных устройств — `0`. Второй inhibit —
+до перезагрузки; после неё hwdb оставляет клавиши Goodix в `reserved`.
 
 Дальше руками:
 
@@ -91,6 +97,121 @@ sudo apt install evtest
 grep -B4 'Huawei WMI hotkeys\|AT Translated' /proc/bus/input/devices
 sudo evtest /dev/input/eventN        # по одному: клавиатура и Huawei WMI hotkeys
 ```
+
+## Яркость и тачпад
+
+**Статус: исправлено на этой машине 2026-12-06.** Причина подтверждена, hwdb установлен,
+яркость стабильна, `Fn+F2` и `Fn+F3` работают.
+
+### Симптом
+
+- яркость внезапно прыгает на 100%; ползунок в трее не держится — значение сразу возвращается;
+- `Fn+F1` снижает яркость, но через несколько секунд она снова уезжает вверх;
+- `Fn+F2` выглядит нерабочей;
+- иногда «пропадает» тачпад: курсор не двигается, хотя устройство в системе есть.
+
+### Причина
+
+Goodix-тачпад `GXT7863` (`27C6:01E0`) отдаёт **третью HID-коллекцию**
+`GXT7863:00 27C6:01E0 UNKNOWN` (`input12`/`event5` на этой машине). В `modalias` у неё
+`kE0,E1,F8` — brightness down/up и mic mute. Коллекция шлёт `KEY_BRIGHTNESSUP`/`DOWN`
+**без release**, ядро автоповторяет её ~30 раз/с. Ползунок KDE пишет новое значение, но
+следующее фантомное событие возвращает 100%. `Fn+F1` временно побеждает, пока фантом снова
+не накрутит вверх. `Fn+F2` при этом «не работает», потому что яркость уже максимальная.
+
+Правило `99-honor-fmbp-input.rules` закрывало только фантом **тачскрина** FTSC1000
+(`KEY_MICMUTE`), а hwdb для клавиатуры гасил только scancode `f8`. До Goodix-фантома они
+не доставали: `inhibited` у `GXT7863 ... UNKNOWN` оставался `0`.
+
+Проверить источник:
+
+```sh
+cat /sys/class/input/input*/name | grep -n UNKNOWN
+for d in /sys/class/input/input*; do
+    [ -f "$d/name" ] || continue
+    printf '%s inhibited=%s %s\n' "$(basename "$d")" \
+        "$(cat "$d/inhibited" 2>/dev/null)" "$(cat "$d/name")"
+done
+```
+
+`input12`/`event5` (номера могут меняться) — `GXT7863:00 27C6:01E0 UNKNOWN`,
+`inhibited=0`. В `modalias` видны `kE0,E1` — brightness down/up.
+
+`Fn+F3` — отдельная история: это **аппаратный тумблер тачпада** на уровне EC. ОС не получает
+`KEY_TOUCHPAD_TOGGLE` (в стоковом `huawei-wmi` его нет), KWin продолжает показывать
+`enabled=true`, но тачпад выключен. Поэтому «пропавший курсор» лечится повторным `Fn+F3`,
+а не настройками KDE.
+
+### Исправление
+
+Файл `61-honor-fmbp-touchpad.hwdb` переводит vendor-usages Goodix в `reserved`:
+
+```
+evdev:input:b0018v27C6p01E0*
+ KEYBOARD_KEY_ff010003=reserved
+ KEYBOARD_KEY_ff010004=reserved
+ KEYBOARD_KEY_ff010001=reserved
+```
+
+Запуск (ставит оба hwdb и правило, перезагружает udev):
+
+```sh
+sudo sh setup-input.sh
+```
+
+Скрипт дополнительно выставляет `inhibited=1` обеим фантомным коллекциям, чтобы фикс
+заработал без перезагрузки. После перезагрузки hwdb оставляет клавиши Goodix в `reserved`,
+даже если сама коллекция снова `inhibited=0`.
+
+Если нужно вручную, без скрипта:
+
+```sh
+echo 1 | sudo tee /sys/class/input/input12/inhibited   # номер проверить выше
+sudo systemd-hwdb update
+sudo udevadm control --reload
+sudo udevadm trigger --action=change --subsystem-match=input
+```
+
+### Проверка
+
+```sh
+udevadm hwdb --test='evdev:input:b0018v27C6p01E0*'
+```
+
+Ожидается три строки `KEYBOARD_KEY_ff0100...=reserved`.
+
+Яркость не должна меняться сама:
+
+```sh
+for i in $(seq 1 10); do
+    cat /sys/class/backlight/intel_backlight/brightness
+    sleep 1
+done
+```
+
+Значение должно быть одинаковым. На этой машине после фикса `106` = KWin `0.15 × 704`.
+
+Дальше руками:
+
+1. Подвигать ползунок яркости в трее — значение держится.
+2. `Fn+F2` — яркость растёт (если нет, см. ниже).
+3. `Fn+F3` — тачпад включается/выключается; курсор возвращается.
+
+Если `Fn+F2` всё ещё не работает: в стоковом `huawei-wmi` нет полного FMB-P keymap
+(часть Fn-клавиш, включая F3/F8/Fn+P, приходит «unknown»). Штатный путь — DKMS-модуль
+`huawei-wmi` с FMB-P keymap из `colorcube/Linux-on-Honor-Magicbook-14-Pro`
+(`fixes/huawei-wmi-dkms/`). Это отдельный шаг; сначала проверьте, что фантом яркости ушёл.
+
+### Откат
+
+```sh
+sudo rm /etc/udev/hwdb.d/61-honor-fmbp-touchpad.hwdb
+sudo systemd-hwdb update
+sudo udevadm control --reload
+sudo udevadm trigger --action=change --subsystem-match=input
+```
+
+Для этой загрузки вернуть `inhibited=0` у `GXT7863:00 27C6:01E0 UNKNOWN` или перезагрузиться.
 
 ## Второй симптом: `Fn+F7` переключает дважды
 
@@ -238,20 +359,24 @@ pactl set-card-profile alsa_card.pci-0000_00_1f.3-platform-skl_hda_dsp_generic o
 | Откат | пять команд | две команды |
 | Состояние | готов, не применён | готов, не применён |
 
-## Откат первого фикса (фантомный mute)
+## Откат фиксов фантомных коллекций
 
 ```sh
 sudo rm /etc/udev/rules.d/99-honor-fmbp-input.rules
 sudo rm /etc/udev/hwdb.d/61-honor-fmbp-keyboard.hwdb
+sudo rm /etc/udev/hwdb.d/61-honor-fmbp-touchpad.hwdb
 sudo udevadm control --reload
 sudo systemd-hwdb update
 for d in /sys/class/input/input*; do
-    [ "$(cat "$d/name" 2>/dev/null)" = "FTSC1000:00 2808:5662 UNKNOWN" ] && \
-        echo 0 | sudo tee "$d/inhibited"
+    [ -f "$d/name" ] || continue
+    case "$(cat "$d/name")" in
+        "FTSC1000:00 2808:5662 UNKNOWN"|"GXT7863:00 27C6:01E0 UNKNOWN")
+            echo 0 | sudo tee "$d/inhibited" ;;
+    esac
 done
 ```
 
-Или просто перезагрузиться после удаления файлов — правило перестанет применяться.
+Или просто перезагрузиться после удаления файлов — правила и hwdb перестанут применяться.
 
 ## Источники
 
@@ -260,4 +385,10 @@ done
 - [drphilth/honor-magicbook-pro-14-cachy](https://github.com/drphilth/honor-magicbook-pro-14-cachy) —
   `honor-fmbp/config/udev/` (inhibit «phantom `KEY_MICMUTE`» + hwdb для scancode `e078`);
 - [colorcube/Linux-on-Honor-Magicbook-14-Pro](https://github.com/colorcube/Linux-on-Honor-Magicbook-14-Pro) —
-  тачскрин FTSC1000, обсуждение фантомных событий.
+  тачскрин FTSC1000, обсуждение фантомных событий;
+- [issue #3: Unwanted screen brightness changes](https://github.com/colorcube/Linux-on-Honor-Magicbook-14-Pro/issues/3) —
+  Goodix GXT7863, фантомные `KEY_BRIGHTNESSUP/DOWN`, первопричина и hwdb;
+- [`fixes/udev/61-honor-fmbp-touchpad.hwdb`](https://github.com/colorcube/Linux-on-Honor-Magicbook-14-Pro/blob/main/fixes/udev/61-honor-fmbp-touchpad.hwdb) —
+  исходный hwdb, положенный в этот проект;
+- [`docs/hardware/display.md`](https://github.com/colorcube/Linux-on-Honor-Magicbook-14-Pro/blob/main/docs/hardware/display.md) —
+  разбор ghost-устройства и `Fn+F3`.

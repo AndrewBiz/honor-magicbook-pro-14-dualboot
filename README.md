@@ -4,9 +4,10 @@
 остаётся Windows, и тюнинг уже установленной Debian. Сложные шаги вынесены в отдельные
 каталоги с документацией и скриптами.
 
-**Состояние на 2026-11-19:** Debian 13.7 установлен и загружается сам. Работают KDE, Wi-Fi,
-swap, тачскрин и диктовка Handy; фантомный mute микрофона от тачскрина отключён. Осталось
-добавить Windows в меню GRUB, решить по `Fn+F7` и продолжать тюнинг.
+**Состояние на 2026-12-06:** Debian 13.7 установлен и загружается сам. Работают KDE, Wi-Fi,
+swap, тачскрин, тачпад и диктовка Handy; фантомный mute микрофона от тачскрина и фантомная
+яркость от тачпада исправлены. Осталось добавить Windows в меню GRUB, решить по `Fn+F7` и
+продолжать тюнинг.
 
 ## Часть 1 — подготовка (Windows основная)
 
@@ -27,6 +28,7 @@ swap, тачскрин и диктовка Handy; фантомный mute мик
 - [x] KDE Plasma: [02-debian-tuning/README.md](02-debian-tuning/README.md#графика)
 - [x] Swap-файл 8 ГиБ и `vm.swappiness=10`: [02-debian-tuning/swap/README.md](02-debian-tuning/swap/README.md)
 - [x] Фантомный mute микрофона от тачскрина: [02-debian-tuning/input/README.md](02-debian-tuning/input/README.md)
+- [x] Фантомная яркость от тачпада и `Fn+F2`/`Fn+F3`: [02-debian-tuning/input/README.md](02-debian-tuning/input/README.md#яркость-и-тачпад)
 - [ ] `Fn+F7` переключает микрофон дважды: выбрать вариант A или B — [02-debian-tuning/input/README.md](02-debian-tuning/input/README.md#второй-симптом-fnf7-переключает-дважды)
 - [x] Диктовка Handy вставляет текст в Wayland-приложения: [02-debian-tuning/handy/README.md](02-debian-tuning/handy/README.md)
 - [ ] Windows в меню GRUB: [02-debian-tuning/windows-grub.md](02-debian-tuning/windows-grub.md)
@@ -52,7 +54,7 @@ swap, тачскрин и диктовка Handy; фантомный mute мик
 02-debian-tuning/    шаги из уже установленной Debian
   apt/               быстрые зеркала пакетов
   swap/              swap-файл
-  input/             клавиши и тачскрин (фантомный mute)
+  input/             клавиши, тачскрин и тачпад (фантомные события)
   handy/             диктовка Handy: dotool + uinput
   network/           Wi-Fi, USB-тетеринг, офлайн-пакеты
   diagnostics/       сбор логов

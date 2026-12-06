@@ -3,10 +3,10 @@
 Все шаги выполняются из уже загруженной Debian. Установка описана в
 [../01-windows-prep/README.md](../01-windows-prep/README.md).
 
-**Состояние на 2026-11-19:** Debian 13.7, ядро 6.12.117, KDE Plasma + SDDM, Wi-Fi
+**Состояние на 2026-12-06:** Debian 13.7, ядро 6.12.118, KDE Plasma + SDDM, Wi-Fi
 `wlp0s20f3` через NetworkManager, swap-файл 8 ГиБ, фантомный mute микрофона от тачскрина
-отключён, диктовка Handy вставляет текст в Konsole; по двойному переключению `Fn+F7` решение
-не принято.
+и фантомная яркость от тачпада отключены, диктовка Handy вставляет текст в Konsole; по
+двойному переключению `Fn+F7` решение не принято.
 
 ## Чеклист
 
@@ -15,6 +15,7 @@
 - [x] Графика KDE — команды ниже
 - [x] Swap-файл и `vm.swappiness` — [swap/README.md](swap/README.md)
 - [x] Фантомный mute микрофона от тачскрина — [input/README.md](input/README.md)
+- [x] Фантомная яркость от тачпада и `Fn+F2`/`Fn+F3` — [input/README.md](input/README.md#яркость-и-тачпад)
 - [ ] `Fn+F7` переключает микрофон дважды: выбрать вариант A или B — [input/README.md](input/README.md#второй-симптом-fnf7-переключает-дважды)
 - [x] Вставка диктовки Handy в Wayland-приложения — [handy/README.md](handy/README.md)
 - [ ] Windows в меню GRUB — [windows-grub.md](windows-grub.md)
